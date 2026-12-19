@@ -8,6 +8,7 @@ VER_FILEDESCRIPTION_STR = "Wine Vulkan ICD"
 
 SOURCES = \
 	loader.c \
+	loader_batch.c \
 	loader_thunks.c \
 	vulkan.c \
 	vulkan_thunks.c \

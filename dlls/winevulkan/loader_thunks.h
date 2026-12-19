@@ -765,6 +765,7 @@ enum unix_call
     unix_vkWriteMicromapsPropertiesEXT,
     unix_vkWriteResourceDescriptorsEXT,
     unix_vkWriteSamplerDescriptorsEXT,
+    unix_wine_batch,
     unix_count,
 };
 

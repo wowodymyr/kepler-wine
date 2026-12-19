@@ -72570,6 +72570,54 @@ BOOL wine_vk_is_type_wrapped(VkObjectType type)
         type == VK_OBJECT_TYPE_SWAPCHAIN_KHR;
 }
 
+/* Replays a batch of recorded Unix calls (see loader_batch.c). Each record is
+ * { uint32 code, uint32 length, params... }, 8-byte aligned. */
+#ifdef _WIN64
+extern const unixlib_entry_t __wine_unix_call_funcs[];
+extern const unixlib_entry_t __wine_unix_call_wow64_funcs[];
+#else
+extern const unixlib_entry_t __wine_unix_call_funcs[];
+#endif
+
+static NTSTATUS wine_vk_batch_run(const unixlib_entry_t *funcs, char *p, uint32_t size)
+{
+    char *end = p + size;
+    while (p + 8 <= end)
+    {
+        uint32_t code = ((const uint32_t *)p)[0], len = ((const uint32_t *)p)[1];
+        if (len < 8 || code >= unix_wine_batch) break;
+        funcs[code](p + 8);
+        p += len;
+    }
+    return STATUS_SUCCESS;
+}
+
+#ifdef _WIN64
+static NTSTATUS thunk64_wine_batch(void *args)
+{
+    struct
+    {
+        void *data;
+        uint32_t size;
+    } *params = args;
+    return wine_vk_batch_run(__wine_unix_call_funcs, params->data, params->size);
+}
+#endif /* _WIN64 */
+
+static NTSTATUS thunk32_wine_batch(void *args)
+{
+    struct
+    {
+        PTR32 data;
+        uint32_t size;
+    } *params = args;
+#ifdef _WIN64
+    return wine_vk_batch_run(__wine_unix_call_wow64_funcs, UlongToPtr(params->data), params->size);
+#else
+    return wine_vk_batch_run(__wine_unix_call_funcs, UlongToPtr(params->data), params->size);
+#endif
+}
+
 #ifdef _WIN64
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
@@ -73320,6 +73368,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     thunk64_vkWriteMicromapsPropertiesEXT,
     (void *)thunk64_vkWriteResourceDescriptorsEXT,
     (void *)thunk64_vkWriteSamplerDescriptorsEXT,
+    thunk64_wine_batch,
 };
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_count);
 
@@ -74077,5 +74126,6 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     thunk32_vkWriteMicromapsPropertiesEXT,
     (void *)thunk32_vkWriteResourceDescriptorsEXT,
     (void *)thunk32_vkWriteSamplerDescriptorsEXT,
+    thunk32_wine_batch,
 };
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_count);

@@ -143,7 +143,42 @@ struct is_available_device_function_params
     const char *name;
 };
 
-#define UNIX_CALL(code, params) WINE_UNIX_CALL(unix_ ## code, params)
+struct wine_vk_batch;
+struct wine_batch_params
+{
+    void *data;
+    uint32_t size;
+};
+void wine_vk_batch_init(void);
+void wine_vk_batch_flush(void);
+void wine_vk_batch_flush_slow(struct wine_vk_batch *b);
+void *wine_vk_batch_reserve(unsigned int code, uint32_t params_size, uint32_t extra, char **extra_out);
+BOOL wine_vk_batch_simple(unsigned int code, const void *params, uint32_t size);
+void wine_vk_batch_template_created(const VkDescriptorUpdateTemplateCreateInfo *info, VkDescriptorUpdateTemplate handle);
+void wine_vk_batch_template_destroyed(VkDescriptorUpdateTemplate handle);
+struct vkCmdBindVertexBuffers_params;
+struct vkCmdBindVertexBuffers2_params;
+struct vkCmdBindDescriptorSets_params;
+struct vkCmdPushConstants_params;
+struct vkCmdSetViewport_params;
+struct vkCmdSetViewportWithCount_params;
+struct vkCmdSetScissor_params;
+struct vkCmdSetScissorWithCount_params;
+struct vkCmdSetBlendConstants_params;
+struct vkUpdateDescriptorSetWithTemplate_params;
+BOOL wine_vk_batch_vkCmdBindVertexBuffers(struct vkCmdBindVertexBuffers_params *params);
+BOOL wine_vk_batch_vkCmdBindVertexBuffers2(unsigned int code, struct vkCmdBindVertexBuffers2_params *params);
+BOOL wine_vk_batch_vkCmdBindDescriptorSets(struct vkCmdBindDescriptorSets_params *params);
+BOOL wine_vk_batch_vkCmdPushConstants(struct vkCmdPushConstants_params *params);
+BOOL wine_vk_batch_vkCmdSetViewport(unsigned int code, struct vkCmdSetViewport_params *params);
+BOOL wine_vk_batch_vkCmdSetViewportWithCount(unsigned int code, struct vkCmdSetViewportWithCount_params *params);
+BOOL wine_vk_batch_vkCmdSetScissor(unsigned int code, struct vkCmdSetScissor_params *params);
+BOOL wine_vk_batch_vkCmdSetScissorWithCount(unsigned int code, struct vkCmdSetScissorWithCount_params *params);
+BOOL wine_vk_batch_vkCmdSetBlendConstants(struct vkCmdSetBlendConstants_params *params);
+BOOL wine_vk_batch_vkUpdateDescriptorSetWithTemplate(unsigned int code, struct vkUpdateDescriptorSetWithTemplate_params *params);
+
+/* Flush batched command recording before any other Unix call, keeping call order. */
+#define UNIX_CALL(code, params) (wine_vk_batch_flush(), WINE_UNIX_CALL(unix_ ## code, params))
 #define UNIX_CALL_CHECKED(code, params)                           \
     do {                                                          \
         NTSTATUS status = UNIX_CALL(code, params);                \
