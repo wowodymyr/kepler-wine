@@ -768,6 +768,24 @@ const char *debug_d3d12_descriptor_range(const D3D12_DESCRIPTOR_RANGE *r)
             r->OffsetInDescriptorsFromTableStart);
 }
 
+const char *debug_d3d12_dsv_dimension(D3D12_DSV_DIMENSION d)
+{
+    switch (d)
+    {
+#define TO_STR(d) case D3D12_DSV_DIMENSION_##d: return #d;
+        TO_STR(UNKNOWN)
+        TO_STR(TEXTURE1D)
+        TO_STR(TEXTURE1DARRAY)
+        TO_STR(TEXTURE2D)
+        TO_STR(TEXTURE2DARRAY)
+        TO_STR(TEXTURE2DMS)
+        TO_STR(TEXTURE2DMSARRAY)
+#undef TO_STR
+    }
+
+    return vkd3d_dbg_sprintf("UNKNOWN(%#x)", d);
+}
+
 const char *debug_d3d12_feature(D3D12_FEATURE f)
 {
     switch (f)
@@ -871,6 +889,22 @@ const char *debug_d3d12_filter(D3D12_FILTER f)
     return vkd3d_dbg_sprintf("UNKNOWN(%#x)", f);
 }
 
+const char *debug_d3d12_resource_dimension(D3D12_RESOURCE_DIMENSION d)
+{
+    switch (d)
+    {
+#define TO_STR(d) case D3D12_RESOURCE_DIMENSION_##d: return #d;
+        TO_STR(UNKNOWN)
+        TO_STR(BUFFER)
+        TO_STR(TEXTURE1D)
+        TO_STR(TEXTURE2D)
+        TO_STR(TEXTURE3D)
+#undef TO_STR
+    }
+
+    return vkd3d_dbg_sprintf("UNKNOWN(%#x)", d);
+}
+
 const char *debug_d3d12_root_signature_flags(D3D12_ROOT_SIGNATURE_FLAGS flags)
 {
     struct debug_buffer buffer;
@@ -893,6 +927,26 @@ const char *debug_d3d12_root_signature_flags(D3D12_ROOT_SIGNATURE_FLAGS flags)
 #undef FLAG_TO_STR
 
     return debug_buffer_ret(&buffer, flags, "NONE");
+}
+
+const char *debug_d3d12_rtv_dimension(D3D12_RTV_DIMENSION d)
+{
+    switch (d)
+    {
+#define TO_STR(d) case D3D12_RTV_DIMENSION_##d: return #d;
+        TO_STR(UNKNOWN)
+        TO_STR(BUFFER)
+        TO_STR(TEXTURE1D)
+        TO_STR(TEXTURE1DARRAY)
+        TO_STR(TEXTURE2D)
+        TO_STR(TEXTURE2DARRAY)
+        TO_STR(TEXTURE2DMS)
+        TO_STR(TEXTURE2DMSARRAY)
+        TO_STR(TEXTURE3D)
+#undef TO_STR
+    }
+
+    return vkd3d_dbg_sprintf("UNKNOWN(%#x)", d);
 }
 
 static const char *debug_d3d12_shader_component(D3D12_SHADER_COMPONENT_MAPPING component)
@@ -945,6 +999,29 @@ const char *debug_d3d12_shader_visibility(D3D12_SHADER_VISIBILITY v)
     return vkd3d_dbg_sprintf("UNKNOWN(%#x)", v);
 }
 
+const char *debug_d3d12_srv_dimension(D3D12_SRV_DIMENSION d)
+{
+    switch (d)
+    {
+#define TO_STR(d) case D3D12_SRV_DIMENSION_##d: return #d;
+        TO_STR(UNKNOWN)
+        TO_STR(BUFFER)
+        TO_STR(TEXTURE1D)
+        TO_STR(TEXTURE1DARRAY)
+        TO_STR(TEXTURE2D)
+        TO_STR(TEXTURE2DARRAY)
+        TO_STR(TEXTURE2DMS)
+        TO_STR(TEXTURE2DMSARRAY)
+        TO_STR(TEXTURE3D)
+        TO_STR(TEXTURECUBE)
+        TO_STR(TEXTURECUBEARRAY)
+        TO_STR(RAYTRACING_ACCELERATION_STRUCTURE)
+#undef TO_STR
+    }
+
+    return vkd3d_dbg_sprintf("UNKNOWN(%#x)", d);
+}
+
 const char *debug_d3d12_static_border_color(D3D12_STATIC_BORDER_COLOR c)
 {
     switch (c)
@@ -973,6 +1050,24 @@ const char *debug_d3d12_texture_address_mode(D3D12_TEXTURE_ADDRESS_MODE m)
     }
 
     return vkd3d_dbg_sprintf("UNKNOWN(%#x)", m);
+}
+
+const char *debug_d3d12_uav_dimension(D3D12_UAV_DIMENSION d)
+{
+    switch (d)
+    {
+#define TO_STR(d) case D3D12_UAV_DIMENSION_##d: return #d;
+        TO_STR(UNKNOWN)
+        TO_STR(BUFFER)
+        TO_STR(TEXTURE1D)
+        TO_STR(TEXTURE1DARRAY)
+        TO_STR(TEXTURE2D)
+        TO_STR(TEXTURE2DARRAY)
+        TO_STR(TEXTURE3D)
+#undef TO_STR
+    }
+
+    return vkd3d_dbg_sprintf("UNKNOWN(%#x)", d);
 }
 
 const char *debug_denormal_mode(enum vkd3d_shader_denormal_mode m)

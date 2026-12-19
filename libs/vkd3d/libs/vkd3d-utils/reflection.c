@@ -18,7 +18,8 @@
  */
 
 #include "vkd3d_utils_private.h"
-#include <d3d10.h>
+#include <d3dcommon.h>
+#include <d3d10effect.h>
 #include <d3d10_1shader.h>
 #include <d3d11shader.h>
 #include <d3d12shader.h>

@@ -48,7 +48,8 @@ struct parse_parameter
     struct hlsl_type *type;
     const char *name;
     struct hlsl_semantic semantic;
-    struct hlsl_reg_reservation reg_reservation;
+    struct hlsl_reg_reservation_list reservations;
+    struct hlsl_packoffset offset;
     uint32_t modifiers;
     struct parse_initializer initializer;
 };
@@ -56,7 +57,9 @@ struct parse_parameter
 struct parse_colon_attributes
 {
     struct hlsl_semantic semantic;
-    struct hlsl_reg_reservation reg_reservation;
+    struct hlsl_reg_reservation_list reservations;
+    size_t reservation_capacity;
+    struct hlsl_packoffset offset;
 };
 
 struct parse_array_sizes
@@ -73,7 +76,8 @@ struct parse_variable_def
     char *name;
     struct parse_array_sizes arrays;
     struct hlsl_semantic semantic;
-    struct hlsl_reg_reservation reg_reservation;
+    struct hlsl_reg_reservation_list reservations;
+    struct hlsl_packoffset offset;
     struct parse_initializer initializer;
     struct hlsl_scope *annotations;
 
@@ -706,10 +710,15 @@ static struct hlsl_block *create_loop(struct hlsl_ctx *ctx, enum hlsl_loop_type 
         }
         else if (!strcmp(attr->name, "loop"))
         {
-            unroll_type = HLSL_LOOP_FORCE_LOOP;
+            /* [loop] doesn't override fastopt. */
+            if (unroll_type == HLSL_LOOP_UNROLL)
+                unroll_type = HLSL_LOOP_FORCE_LOOP;
         }
-        else if (!strcmp(attr->name, "fastopt")
-                || !strcmp(attr->name, "allow_uav_condition"))
+        else if (!strcmp(attr->name, "fastopt"))
+        {
+            unroll_type = HLSL_LOOP_FASTOPT;
+        }
+        else if (!strcmp(attr->name, "allow_uav_condition"))
         {
             hlsl_fixme(ctx, loc, "Unhandled attribute '%s'.", attr->name);
         }
@@ -770,6 +779,7 @@ static void cleanup_parse_attribute_list(struct parse_attribute_list *attr_list)
 static void parse_colon_attributes_cleanup(struct parse_colon_attributes *a)
 {
     hlsl_cleanup_semantic(&a->semantic);
+    vkd3d_free(a->reservations.list);
 }
 
 static void parse_function_cleanup(struct parse_function *f)
@@ -1070,6 +1080,9 @@ static struct hlsl_type *apply_type_modifiers(struct hlsl_ctx *ctx, struct hlsl_
                 "'row_major' and 'column_major' modifiers are only allowed for matrices.");
     }
 
+    if (type->class == HLSL_CLASS_STRUCT)
+        *modifiers &= ~HLSL_MODIFIER_GLOBALLYCOHERENT;
+
     if (!default_majority && !(*modifiers & HLSL_TYPE_MODIFIERS_MASK))
         return type;
 
@@ -1181,7 +1194,7 @@ static bool gen_struct_fields(struct hlsl_ctx *ctx, struct parse_fields *fields,
             hlsl_error(ctx, &v->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_SYNTAX, "Illegal initializer on a struct field.");
             cleanup_parse_initializer(&v->initializer);
         }
-        if (v->reg_reservation.offset_type)
+        if (v->offset.type)
             hlsl_error(ctx, &v->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                 "packoffset() is not allowed inside struct definitions.");
         vkd3d_free(v);
@@ -1328,7 +1341,7 @@ static bool add_func_parameter(struct hlsl_ctx *ctx, struct hlsl_func_parameters
         hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_MODIFIER,
                 "Parameter '%s' is declared as both \"out\" and \"const\".", param->name);
 
-    if (param->reg_reservation.offset_type)
+    if (param->offset.type)
         hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                 "packoffset() is not allowed on function parameters.");
 
@@ -1344,9 +1357,12 @@ static bool add_func_parameter(struct hlsl_ctx *ctx, struct hlsl_func_parameters
     if (hlsl_get_stream_output_type(param->type))
         check_invalid_stream_output_object(ctx, param->type, param->name, loc);
 
-    if (!(var = hlsl_new_var(ctx, param->name, param->type, loc, &param->semantic, modifiers,
-            &param->reg_reservation)))
+    if (!(var = hlsl_new_var(ctx, param->name, param->type, loc,
+            &param->semantic, modifiers, &param->offset, &param->reservations)))
+    {
+        vkd3d_free(param->reservations.list);
         return false;
+    }
     var->is_param = 1;
 
     if (param->initializer.args_count)
@@ -1396,7 +1412,7 @@ static void add_pass(struct hlsl_ctx *ctx, const char *name, struct hlsl_scope *
     struct hlsl_type *type;
 
     type = hlsl_get_type(ctx->globals, "pass", false, false);
-    if (!(var = hlsl_new_var(ctx, name, type, loc, NULL, 0, NULL)))
+    if (!(var = hlsl_new_var(ctx, name, type, loc, NULL, 0, NULL, NULL)))
         return;
     var->annotations = annotations;
 
@@ -1422,7 +1438,7 @@ static void add_technique(struct hlsl_ctx *ctx, const char *name, struct hlsl_sc
     }
 
     type = hlsl_get_type(ctx->globals, typename, false, false);
-    if (!(var = hlsl_new_var(ctx, name, type, loc, NULL, 0, NULL)))
+    if (!(var = hlsl_new_var(ctx, name, type, loc, NULL, 0, NULL, NULL)))
         return;
     var->scope = scope;
     var->annotations = annotations;
@@ -1444,7 +1460,7 @@ static void add_effect_group(struct hlsl_ctx *ctx, const char *name, struct hlsl
     }
 
     type = hlsl_get_type(ctx->globals, "fxgroup", false, false);
-    if (!(var = hlsl_new_var(ctx, name, type, loc, NULL, 0, NULL)))
+    if (!(var = hlsl_new_var(ctx, name, type, loc, NULL, 0, NULL, NULL)))
         return;
     var->scope = scope;
     var->annotations = annotations;
@@ -1452,34 +1468,59 @@ static void add_effect_group(struct hlsl_ctx *ctx, const char *name, struct hlsl
     hlsl_add_var(ctx, var);
 }
 
-static bool parse_reservation_index(struct hlsl_ctx *ctx, const char *string, unsigned int bracket_offset,
-        struct hlsl_reg_reservation *reservation)
+static bool parse_reservation_index(struct hlsl_ctx *ctx, const char *string, const char *profile,
+        unsigned int bracket_offset, struct hlsl_reg_reservation *reservation)
 {
     char *endptr;
 
-    reservation->reg_type = ascii_tolower(string[0]);
+    reservation->shader_type = VKD3D_SHADER_TYPE_UNSPECIFIED;
+    if (profile)
+    {
+        if ((reservation->profile = hlsl_get_target_info(profile)))
+            reservation->shader_type = reservation->profile->type;
+        else if (!strcmp(profile, "vs"))
+            reservation->shader_type = VKD3D_SHADER_TYPE_VERTEX;
+        else if (!strcmp(profile, "ps"))
+            reservation->shader_type = VKD3D_SHADER_TYPE_PIXEL;
+        else if (!strcmp(profile, "hs"))
+            reservation->shader_type = VKD3D_SHADER_TYPE_HULL;
+        else if (!strcmp(profile, "ds"))
+            reservation->shader_type = VKD3D_SHADER_TYPE_DOMAIN;
+        else if (!strcmp(profile, "gs"))
+            reservation->shader_type = VKD3D_SHADER_TYPE_GEOMETRY;
+        else if (!strcmp(profile, "cs"))
+            reservation->shader_type = VKD3D_SHADER_TYPE_COMPUTE;
+        else if (!strcmp(profile, "fx"))
+            reservation->shader_type = VKD3D_SHADER_TYPE_EFFECT;
+        else if (!strcmp(profile, "tx"))
+            reservation->shader_type = VKD3D_SHADER_TYPE_TEXTURE;
+        else
+            return false;
+    }
+
+    reservation->type = ascii_tolower(string[0]);
 
     /* Prior to SM5.1, fxc simply ignored bracket offsets for 'b' types. */
-    if (reservation->reg_type == 'b' && hlsl_version_lt(ctx, 5, 1))
+    if (reservation->type == 'b' && hlsl_version_lt(ctx, 5, 1))
     {
         bracket_offset = 0;
     }
 
     if (string[1] == '\0')
     {
-        reservation->reg_index = bracket_offset;
+        reservation->index = bracket_offset;
         return true;
     }
 
-    reservation->reg_index = strtoul(string + 1, &endptr, 10) + bracket_offset;
+    reservation->index = strtoul(string + 1, &endptr, 10) + bracket_offset;
 
     if (*endptr)
     {
         /* fxc for SM >= 4 treats all parse failures for 'b' types as successes,
          * setting index to -1. It will later fail while validating slot limits. */
-        if (reservation->reg_type == 'b' && hlsl_version_ge(ctx, 4, 0))
+        if (reservation->type == 'b' && hlsl_version_ge(ctx, 4, 0))
         {
-            reservation->reg_index = -1;
+            reservation->index = -1;
             return true;
         }
 
@@ -1496,16 +1537,16 @@ static bool parse_reservation_space(const char *string, uint32_t *space)
     return !ascii_strncasecmp(string, "space", 5) && sscanf(string + 5, "%u", space);
 }
 
-static struct hlsl_reg_reservation parse_packoffset(struct hlsl_ctx *ctx, const char *reg_string,
+static struct hlsl_packoffset parse_packoffset(struct hlsl_ctx *ctx, const char *reg_string,
         const char *swizzle, const struct vkd3d_shader_location *loc)
 {
-    struct hlsl_reg_reservation reservation = {0};
+    struct hlsl_packoffset reservation = {0};
     char *endptr;
 
     if (hlsl_version_lt(ctx, 4, 0))
         return reservation;
 
-    reservation.offset_index = strtoul(reg_string + 1, &endptr, 10);
+    reservation.index = strtoul(reg_string + 1, &endptr, 10);
     if (*endptr)
     {
         hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
@@ -1513,15 +1554,15 @@ static struct hlsl_reg_reservation parse_packoffset(struct hlsl_ctx *ctx, const 
         return reservation;
     }
 
-    reservation.offset_type = ascii_tolower(reg_string[0]);
-    if (reservation.offset_type != 'c')
+    reservation.type = ascii_tolower(reg_string[0]);
+    if (reservation.type != 'c')
     {
         hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                 "Only 'c' registers are allowed in packoffset().");
         return reservation;
     }
 
-    reservation.offset_index *= 4;
+    reservation.index *= 4;
 
     if (swizzle)
     {
@@ -1530,13 +1571,13 @@ static struct hlsl_reg_reservation parse_packoffset(struct hlsl_ctx *ctx, const 
                     "Invalid packoffset() component \"%s\".", swizzle);
 
         if (swizzle[0] == 'x' || swizzle[0] == 'r')
-            reservation.offset_index += 0;
+            reservation.index += 0;
         else if (swizzle[0] == 'y' || swizzle[0] == 'g')
-            reservation.offset_index += 1;
+            reservation.index += 1;
         else if (swizzle[0] == 'z' || swizzle[0] == 'b')
-            reservation.offset_index += 2;
+            reservation.index += 2;
         else if (swizzle[0] == 'w' || swizzle[0] == 'a')
-            reservation.offset_index += 3;
+            reservation.index += 3;
         else
             hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                     "Invalid packoffset() component \"%s\".", swizzle);
@@ -2534,6 +2575,25 @@ static void validate_groupshared_var(struct hlsl_ctx *ctx, const struct hlsl_ir_
     }
 }
 
+static void check_invalid_globallycoherent(struct hlsl_ctx *ctx, const struct hlsl_type *type,
+        const struct vkd3d_shader_location *loc)
+{
+    if (type->class == HLSL_CLASS_ARRAY)
+    {
+        check_invalid_globallycoherent(ctx, type->e.array.type, loc);
+    }
+    else if (type->class == HLSL_CLASS_STRUCT)
+    {
+        for (unsigned int i = 0; i < type->e.record.field_count; ++i)
+            check_invalid_globallycoherent(ctx, type->e.record.fields[i].type, loc);
+    }
+    else if (type->class != HLSL_CLASS_UAV && (type->modifiers & HLSL_MODIFIER_GLOBALLYCOHERENT))
+    {
+        hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_MODIFIER,
+                "globallycoherent can only be used with UAVs.");
+    }
+}
+
 static void declare_var(struct hlsl_ctx *ctx, struct parse_variable_def *v)
 {
     bool nonlocal = ctx->cur_scope == ctx->globals || ctx->cur_scope->namespace;
@@ -2670,9 +2730,10 @@ static void declare_var(struct hlsl_ctx *ctx, struct parse_variable_def *v)
             && ctx->compile_info.const_global_uniforms)
         type = hlsl_type_clone(ctx, type, 0, HLSL_MODIFIER_CONST);
 
-    if (!(var = hlsl_new_var(ctx, var_name, type, &v->loc, &new_semantic, modifiers, &v->reg_reservation)))
+    if (!(var = hlsl_new_var(ctx, var_name, type, &v->loc, &new_semantic, modifiers, &v->offset, &v->reservations)))
     {
         hlsl_cleanup_semantic(&new_semantic);
+        vkd3d_free(v->reservations.list);
         vkd3d_free(var_name);
         return;
     }
@@ -2681,9 +2742,14 @@ static void declare_var(struct hlsl_ctx *ctx, struct parse_variable_def *v)
 
     if (constant_buffer && ctx->cur_scope == ctx->globals)
     {
+        struct hlsl_reg_reservation *reservation = NULL;
+
         if (!(var_name = vkd3d_strdup(v->name)))
             return;
-        var->buffer = hlsl_new_buffer(ctx, HLSL_BUFFER_CONSTANT, var_name, modifiers, &v->reg_reservation, NULL, &v->loc);
+        if (var->reservations.count)
+            reservation = &var->reservations.list[var->reservations.count - 1];
+
+        var->buffer = hlsl_new_buffer(ctx, HLSL_BUFFER_CONSTANT, var_name, modifiers, reservation, NULL, &v->loc);
     }
     else
     {
@@ -2692,7 +2758,7 @@ static void declare_var(struct hlsl_ctx *ctx, struct parse_variable_def *v)
 
     if (var->buffer == ctx->globals_buffer)
     {
-        if (var->reg_reservation.offset_type)
+        if (var->offset.type)
             hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                     "packoffset() is only allowed inside constant buffer declarations.");
     }
@@ -2728,6 +2794,9 @@ static void declare_var(struct hlsl_ctx *ctx, struct parse_variable_def *v)
         if (stream_output)
             hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_MISPLACED_STREAM_OUTPUT,
                     "Stream output object '%s' is not allowed in the global scope.", var->name);
+
+        if (!(modifiers & HLSL_STORAGE_STATIC))
+            check_invalid_globallycoherent(ctx, basic_type, &var->loc);
 
         if ((ctx->profile->major_version < 5 || ctx->profile->type == VKD3D_SHADER_TYPE_EFFECT)
                 && (var->storage_modifiers & HLSL_STORAGE_UNIFORM))
@@ -4325,6 +4394,16 @@ static bool intrinsic_isinf(struct hlsl_ctx *ctx,
     return !!add_expr(ctx, params->instrs, HLSL_OP1_ISINF, args, bool_type, loc);
 }
 
+static bool intrinsic_isnan(struct hlsl_ctx *ctx,
+        const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
+{
+    struct hlsl_type *bool_type = hlsl_change_base_type(ctx, params->args[0]->data_type, HLSL_TYPE_BOOL);
+    struct hlsl_ir_node *args[HLSL_MAX_OPERANDS] = {0};
+
+    args[0] = params->args[0];
+    return !!add_expr(ctx, params->instrs, HLSL_OP1_ISNAN, args, bool_type, loc);
+}
+
 static bool intrinsic_ldexp(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
@@ -5290,12 +5369,50 @@ static bool intrinsic_GetRenderTargetSampleCount(struct hlsl_ctx *ctx,
     return true;
 }
 
-static bool intrinsic_interlocked(struct hlsl_ctx *ctx, enum hlsl_interlocked_op op,
-        const struct parse_initializer *params, const struct vkd3d_shader_location *loc, const char *name)
+static struct hlsl_type *get_interlocked_exchange_type(struct hlsl_ctx *ctx, const struct hlsl_type *type)
 {
-    struct hlsl_ir_node *interlocked, *lhs, *val, *cmp_val = NULL, *orig_val = NULL;
-    struct hlsl_type *lhs_type, *val_type, *ret_type = NULL;
+    if (!type->is_minimum_precision
+            && (type->e.numeric.type == HLSL_TYPE_INT || type->e.numeric.type == HLSL_TYPE_UINT))
+        return hlsl_get_scalar_type(ctx, type->e.numeric.type);
+
+    return hlsl_get_scalar_type(ctx, HLSL_TYPE_FLOAT);
+}
+
+static void check_interlocked_dst_type(struct hlsl_ctx *ctx, const char *name, const struct hlsl_type *type,
+        enum hlsl_interlocked_op op, const struct vkd3d_shader_location *loc)
+{
     struct vkd3d_string_buffer *string;
+
+    if (type->class == HLSL_CLASS_SCALAR && !type->is_minimum_precision)
+    {
+        if (type->e.numeric.type == HLSL_TYPE_INT || type->e.numeric.type == HLSL_TYPE_UINT)
+            return;
+
+        /* InterlockedExchange() also allows float/half destinations,
+         * but not double destinations. */
+        if (op == HLSL_INTERLOCKED_EXCH
+                && (type->e.numeric.type == HLSL_TYPE_FLOAT || type->e.numeric.type == HLSL_TYPE_HALF))
+            return;
+    }
+
+    if ((string = hlsl_type_to_string(ctx, type)))
+    {
+        hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_TYPE,
+                "Unexpected type for argument 0 of '%s': expected %s, but got '%s'.", name,
+                op == HLSL_INTERLOCKED_EXCH ? "'uint', 'int', 'float', or 'half'" : "'uint' or 'int'",
+                string->buffer);
+        hlsl_release_string_buffer(ctx, string);
+    }
+}
+
+/* The object node is set for RWByteAddressBuffer methods, whose first
+ * argument (lhs) is a byte offset. */
+static bool intrinsic_interlocked(struct hlsl_ctx *ctx, struct hlsl_block *block, enum hlsl_interlocked_op op,
+        struct hlsl_ir_node *object, const struct parse_initializer *params,
+        const struct vkd3d_shader_location *loc, const char *name)
+{
+    struct hlsl_ir_node *interlocked, *lhs, *val, *cmp_val = NULL, *orig_val = NULL, *coords = NULL;
+    struct hlsl_type *lhs_type, *val_type, *ret_type = NULL;
     unsigned int writemask, component;
     struct hlsl_deref dst_deref;
     bool matrix_writemask;
@@ -5314,7 +5431,9 @@ static bool intrinsic_interlocked(struct hlsl_ctx *ctx, enum hlsl_interlocked_op
     }
 
     lhs = params->args[0];
-    lhs_type = lhs->data_type;
+    lhs_type = object ? hlsl_get_scalar_type(ctx, HLSL_TYPE_UINT) : lhs->data_type;
+
+    check_interlocked_dst_type(ctx, name, lhs_type, op, loc);
 
     if (op == HLSL_INTERLOCKED_CMP_EXCH)
     {
@@ -5331,52 +5450,66 @@ static bool intrinsic_interlocked(struct hlsl_ctx *ctx, enum hlsl_interlocked_op
     }
 
     if (orig_val)
-        ret_type = lhs_type;
-
-    if (lhs_type->class != HLSL_CLASS_SCALAR || (lhs_type->e.numeric.type != HLSL_TYPE_UINT
-            && lhs_type->e.numeric.type != HLSL_TYPE_INT))
     {
-        if ((string = hlsl_type_to_string(ctx, lhs_type)))
-        {
-            hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_TYPE,
-                    "Unexpected type for argument 0 of '%s': expected 'uint' or 'int', but got '%s'.",
-                    name, string->buffer);
-            hlsl_release_string_buffer(ctx, string);
-        }
-        return false;
+        /* Other than InterlockedExchange(), the original value is returned as
+         * uint for RWByteAddressBuffer methods, and as int otherwise. */
+        if (op == HLSL_INTERLOCKED_EXCH)
+            ret_type = get_interlocked_exchange_type(ctx, orig_val->data_type);
+        else
+            ret_type = hlsl_get_scalar_type(ctx, object ? HLSL_TYPE_UINT : HLSL_TYPE_INT);
     }
 
     /* Interlocked*() functions always take uint for the value parameters,
      * except for InterlockedMax()/InterlockedMin(). */
-    if (op == HLSL_INTERLOCKED_MAX || op == HLSL_INTERLOCKED_MIN)
+    if (op == HLSL_INTERLOCKED_UMAX || op == HLSL_INTERLOCKED_UMIN)
     {
-        enum hlsl_base_type val_base_type = val->data_type->e.numeric.type;
+        /* RWByteAddressBuffer destinations are treated as int. */
+        enum hlsl_base_type dst_base_type = object ? HLSL_TYPE_INT : lhs_type->e.numeric.type;
 
-        /* Floating values are always cast to signed integers. */
-        if (val_base_type == HLSL_TYPE_FLOAT || val_base_type == HLSL_TYPE_HALF || val_base_type == HLSL_TYPE_DOUBLE)
-            val_type = hlsl_get_scalar_type(ctx, HLSL_TYPE_INT);
-        else if (val_base_type != lhs_type->e.numeric.type)
+        if (val->data_type->e.numeric.type == HLSL_TYPE_UINT)
+        {
             val_type = hlsl_get_scalar_type(ctx, HLSL_TYPE_UINT);
+        }
         else
-            val_type = hlsl_get_scalar_type(ctx, val_base_type);
+        {
+            /* For InterlockedMax/Min, values other than uint are always cast to
+             * int first, but the interlocked operation itself is signed only if
+             * the destination type is int as well. */
+            val_type = hlsl_get_scalar_type(ctx, HLSL_TYPE_INT);
+            if (dst_base_type == HLSL_TYPE_INT)
+                op = op == HLSL_INTERLOCKED_UMAX ? HLSL_INTERLOCKED_IMAX : HLSL_INTERLOCKED_IMIN;
+        }
+    }
+    else if (op == HLSL_INTERLOCKED_EXCH)
+    {
+        val_type = get_interlocked_exchange_type(ctx, val->data_type);
     }
     else
     {
         val_type = hlsl_get_scalar_type(ctx, HLSL_TYPE_UINT);
     }
 
-    if (cmp_val && !(cmp_val = add_implicit_conversion(ctx, params->instrs, cmp_val, val_type, loc)))
+    if (cmp_val && !(cmp_val = add_implicit_conversion(ctx, block, cmp_val, val_type, loc)))
         return false;
-    if (!(val = add_implicit_conversion(ctx, params->instrs, val, val_type, loc)))
+    if (!(val = add_implicit_conversion(ctx, block, val, val_type, loc)))
         return false;
 
-    if (!(lhs = resolve_assignment_lhs(ctx, params->instrs, false, lhs,
+    if (object)
+    {
+        if (!(coords = add_implicit_conversion(ctx, block, lhs,
+                hlsl_get_scalar_type(ctx, HLSL_TYPE_UINT), loc)))
+            return false;
+        if (!hlsl_deref_init_from_index_chain(&dst_deref, object, ctx))
+            return false;
+
+        goto done;
+    }
+
+    if (!(lhs = resolve_assignment_lhs(ctx, block, false, lhs,
             &lhs_type, &val, &writemask, &matrix_writemask)))
         return false;
 
     VKD3D_ASSERT(writemask);
-    /* The writemask should be single component. */
-    VKD3D_ASSERT(!(writemask & (writemask - 1)));
 
     component = vkd3d_log2i(writemask);
     if (matrix_writemask)
@@ -5392,8 +5525,8 @@ static bool intrinsic_interlocked(struct hlsl_ctx *ctx, enum hlsl_interlocked_op
 
         VKD3D_ASSERT(!matrix_writemask);
 
-        c = hlsl_block_add_uint_constant(ctx, params->instrs, component, &lhs->loc);
-        cell = hlsl_block_add_index(ctx, params->instrs, lhs, c, &lhs->loc);
+        c = hlsl_block_add_uint_constant(ctx, block, component, &lhs->loc);
+        cell = hlsl_block_add_index(ctx, block, lhs, c, &lhs->loc);
 
         if (!hlsl_deref_init_from_index_chain(&dst_deref, cell, ctx))
             return false;
@@ -5409,15 +5542,16 @@ static bool intrinsic_interlocked(struct hlsl_ctx *ctx, enum hlsl_interlocked_op
                 &dst_deref_prefix, component, &lhs->loc, ctx))
             return false;
 
-        hlsl_block_add_block(params->instrs, &component_path_block);
+        hlsl_block_add_block(block, &component_path_block);
         hlsl_deref_cleanup(&dst_deref_prefix);
     }
 
-    interlocked = hlsl_new_interlocked(ctx, op, ret_type, &dst_deref, NULL, cmp_val, val, loc);
+done:
+    interlocked = hlsl_new_interlocked(ctx, op, ret_type, &dst_deref, coords, cmp_val, val, loc);
     hlsl_deref_cleanup(&dst_deref);
     if (!interlocked)
         return false;
-    hlsl_block_add_instr(params->instrs, interlocked);
+    hlsl_block_add_instr(block, interlocked);
 
     if (orig_val)
     {
@@ -5425,66 +5559,68 @@ static bool intrinsic_interlocked(struct hlsl_ctx *ctx, enum hlsl_interlocked_op
             hlsl_error(ctx, &orig_val->loc, VKD3D_SHADER_ERROR_HLSL_MODIFIES_CONST,
                     "Output argument to '%s' is const.", name);
 
-        if (!add_assignment(ctx, params->instrs, orig_val, ASSIGN_OP_ASSIGN, interlocked, true))
+        if (!add_assignment(ctx, block, orig_val, ASSIGN_OP_ASSIGN, interlocked, true))
             return false;
     }
 
-    add_void_expr(ctx, params->instrs, loc);
+    add_void_expr(ctx, block, loc);
     return true;
 }
 
 static bool intrinsic_InterlockedAdd(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_ADD, params, loc, "InterlockedAdd");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_ADD, NULL, params, loc, "InterlockedAdd");
 }
 
 static bool intrinsic_InterlockedAnd(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_AND, params, loc, "InterlockedAnd");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_AND, NULL, params, loc, "InterlockedAnd");
 }
 
 static bool intrinsic_InterlockedCompareExchange(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_CMP_EXCH, params, loc, "InterlockedCompareExchange");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_CMP_EXCH,
+            NULL, params, loc, "InterlockedCompareExchange");
 }
 
 static bool intrinsic_InterlockedCompareStore(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_CMP_EXCH, params, loc, "InterlockedCompareStore");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_CMP_EXCH,
+            NULL, params, loc, "InterlockedCompareStore");
 }
 
 static bool intrinsic_InterlockedExchange(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_EXCH, params, loc, "InterlockedExchange");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_EXCH, NULL, params, loc, "InterlockedExchange");
 }
 
 static bool intrinsic_InterlockedMax(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_MAX, params, loc, "InterlockedMax");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_UMAX, NULL, params, loc, "InterlockedMax");
 }
 
 static bool intrinsic_InterlockedMin(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_MIN, params, loc, "InterlockedMin");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_UMIN, NULL, params, loc, "InterlockedMin");
 }
 
 static bool intrinsic_InterlockedOr(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_OR, params, loc, "InterlockedOr");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_OR, NULL, params, loc, "InterlockedOr");
 }
 
 static bool intrinsic_InterlockedXor(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    return intrinsic_interlocked(ctx, HLSL_INTERLOCKED_XOR, params, loc, "InterlockedXor");
+    return intrinsic_interlocked(ctx, params->instrs, HLSL_INTERLOCKED_XOR, NULL, params, loc, "InterlockedXor");
 }
 
 static bool intrinsic_AllMemoryBarrier(struct hlsl_ctx *ctx,
@@ -5713,6 +5849,7 @@ intrinsic_functions[] =
     {"fwidth",                              1, true,  intrinsic_fwidth},
     {"isfinite",                            1, true,  intrinsic_isfinite},
     {"isinf",                               1, true,  intrinsic_isinf},
+    {"isnan",                               1, true,  intrinsic_isnan},
     {"ldexp",                               2, true,  intrinsic_ldexp},
     {"length",                              1, true,  intrinsic_length},
     {"lerp",                                3, true,  intrinsic_lerp},
@@ -5765,6 +5902,30 @@ intrinsic_functions[] =
     {"trunc",                               1, true,  intrinsic_trunc},
 };
 
+static bool check_numeric_arguments(struct hlsl_ctx *ctx, const char *name,
+        const struct parse_initializer *args, const struct vkd3d_shader_location *loc)
+{
+    struct vkd3d_string_buffer *string;
+    bool all_numeric = true;
+    unsigned int i;
+
+    for (i = 0; i < args->args_count; ++i)
+    {
+        if (!hlsl_is_numeric_type(args->args[i]->data_type))
+        {
+            all_numeric = false;
+
+            if ((string = hlsl_type_to_string(ctx, args->args[i]->data_type)))
+                hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_TYPE,
+                        "Wrong type for argument %u of '%s': expected a numeric type, but got '%s'.",
+                        i, name, string->buffer);
+            hlsl_release_string_buffer(ctx, string);
+        }
+    }
+
+    return all_numeric;
+}
+
 static int intrinsic_function_name_compare(const void *a, const void *b)
 {
     const struct intrinsic_function *func = b;
@@ -5807,25 +5968,8 @@ static struct hlsl_block *add_call(struct hlsl_ctx *ctx, const struct hlsl_ident
             goto fail;
         }
 
-        if (intrinsic->check_numeric)
-        {
-            unsigned int i;
-
-            for (i = 0; i < args->args_count; ++i)
-            {
-                if (!hlsl_is_numeric_type(args->args[i]->data_type))
-                {
-                    struct vkd3d_string_buffer *string;
-
-                    if ((string = hlsl_type_to_string(ctx, args->args[i]->data_type)))
-                        hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_TYPE,
-                                "Wrong type for argument %u of '%s': expected a numeric type, but got '%s'.",
-                                i + 1, name, string->buffer);
-                    hlsl_release_string_buffer(ctx, string);
-                    goto fail;
-                }
-            }
-        }
+        if (intrinsic->check_numeric && !check_numeric_arguments(ctx, name, args, loc))
+            goto fail;
 
         if (!intrinsic->handler(ctx, args, loc))
             goto fail;
@@ -6716,6 +6860,53 @@ static bool add_sample_grad_method_call(struct hlsl_ctx *ctx, struct hlsl_block 
     return true;
 }
 
+static bool add_interlocked_method_call(struct hlsl_ctx *ctx, struct hlsl_block *block, struct hlsl_ir_node *object,
+        const char *name, const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
+{
+    static const struct
+    {
+        const char *name;
+        enum hlsl_interlocked_op op;
+        unsigned int min_args, max_args;
+    }
+    methods[] =
+    {
+        {"InterlockedAdd",             HLSL_INTERLOCKED_ADD,      2, 3},
+        {"InterlockedAnd",             HLSL_INTERLOCKED_AND,      2, 3},
+        {"InterlockedCompareExchange", HLSL_INTERLOCKED_CMP_EXCH, 4, 4},
+        {"InterlockedCompareStore",    HLSL_INTERLOCKED_CMP_EXCH, 3, 3},
+        {"InterlockedExchange",        HLSL_INTERLOCKED_EXCH,     3, 3},
+        {"InterlockedMax",             HLSL_INTERLOCKED_UMAX,     2, 3},
+        {"InterlockedMin",             HLSL_INTERLOCKED_UMIN,     2, 3},
+        {"InterlockedOr",              HLSL_INTERLOCKED_OR,       2, 3},
+        {"InterlockedXor",             HLSL_INTERLOCKED_XOR,      2, 3},
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(methods); ++i)
+    {
+        if (!strcmp(name, methods[i].name))
+            break;
+    }
+
+    if (params->args_count < methods[i].min_args || params->args_count > methods[i].max_args)
+    {
+        if (methods[i].min_args == methods[i].max_args)
+            hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_WRONG_PARAMETER_COUNT,
+                    "Wrong number of arguments to method '%s': expected %u.", name, methods[i].min_args);
+        else
+            hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_WRONG_PARAMETER_COUNT,
+                    "Wrong number of arguments to method '%s': expected %u or %u.",
+                    name, methods[i].min_args, methods[i].max_args);
+        return false;
+    }
+
+    if (!check_numeric_arguments(ctx, name, params, loc))
+        return false;
+
+    return intrinsic_interlocked(ctx, block, methods[i].op, object, params, loc, name);
+}
+
 static bool add_store_method_call(struct hlsl_ctx *ctx, struct hlsl_block *block, struct hlsl_ir_node *object,
         const char *name, const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
@@ -6839,12 +7030,22 @@ texture_methods[] =
 
 static const struct method_function uav_methods[] =
 {
-    { "GetDimensions", add_getdimensions_method_call, "00111011000000" },
+    { "GetDimensions",              add_getdimensions_method_call, "00111011000000" },
 
-    { "Store",         add_store_method_call,         "00000000000001" },
-    { "Store2",        add_store_method_call,         "00000000000001" },
-    { "Store3",        add_store_method_call,         "00000000000001" },
-    { "Store4",        add_store_method_call,         "00000000000001" },
+    { "InterlockedAdd",             add_interlocked_method_call,   "00000000000001" },
+    { "InterlockedAnd",             add_interlocked_method_call,   "00000000000001" },
+    { "InterlockedCompareExchange", add_interlocked_method_call,   "00000000000001" },
+    { "InterlockedCompareStore",    add_interlocked_method_call,   "00000000000001" },
+    { "InterlockedExchange",        add_interlocked_method_call,   "00000000000001" },
+    { "InterlockedMax",             add_interlocked_method_call,   "00000000000001" },
+    { "InterlockedMin",             add_interlocked_method_call,   "00000000000001" },
+    { "InterlockedOr",              add_interlocked_method_call,   "00000000000001" },
+    { "InterlockedXor",             add_interlocked_method_call,   "00000000000001" },
+
+    { "Store",                      add_store_method_call,         "00000000000001" },
+    { "Store2",                     add_store_method_call,         "00000000000001" },
+    { "Store3",                     add_store_method_call,         "00000000000001" },
+    { "Store4",                     add_store_method_call,         "00000000000001" },
 };
 
 static const struct method_function so_methods[] =
@@ -7216,6 +7417,7 @@ static char *take_unqualified_identifier(struct hlsl_ctx *ctx, struct hlsl_ident
     struct parse_if_body if_body;
     enum parse_assign_op assign_op;
     struct hlsl_reg_reservation reg_reservation;
+    struct hlsl_packoffset packoffset;
     struct parse_colon_attributes colon_attributes;
     struct hlsl_semantic semantic;
     enum hlsl_buffer_type buffer_type;
@@ -7469,7 +7671,7 @@ static char *take_unqualified_identifier(struct hlsl_ctx *ctx, struct hlsl_ident
 %destructor { hlsl_func_parameters_cleanup(&$$); } <parameters>
 
 %type <reg_reservation> register_reservation
-%type <reg_reservation> packoffset_reservation
+%type <packoffset> packoffset_reservation
 
 %type <sampler_dim> texture_type texture_ms_type uav_type rov_type
 %type <patch_type> patch_type
@@ -7643,6 +7845,8 @@ effect_group:
 buffer_declaration:
       var_modifiers buffer_type unqualified_identifier colon_attributes annotations_opt
         {
+            struct hlsl_reg_reservation *reservation = NULL;
+
             if (ctx->cur_scope->namespace)
             {
                 hlsl_fixme(ctx, &@3, "Buffers inside namespaces.");
@@ -7654,9 +7858,22 @@ buffer_declaration:
             if ($4.semantic.name)
                 hlsl_error(ctx, &@4, VKD3D_SHADER_ERROR_HLSL_INVALID_SEMANTIC, "Semantics are not allowed on buffers.");
 
-            if (!(ctx->cur_buffer = hlsl_new_buffer(ctx, $2, $3, $1, &$4.reg_reservation, $5, &@3)))
+            if ($4.reservations.count == 1)
             {
-                parse_colon_attributes_cleanup(&$4);
+                reservation = &$4.reservations.list[0];
+                if (reservation->shader_type != VKD3D_SHADER_TYPE_UNSPECIFIED)
+                    hlsl_error(ctx, &@4, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                            "Constant buffer slots cannot be target specific.");
+            }
+            else if ($4.reservations.count > 1)
+                hlsl_error(ctx, &@4, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                        "Buffers can only be bound to one slot.");
+
+            ctx->cur_buffer = hlsl_new_buffer(ctx, $2, $3, $1, reservation, $5, &@3);
+            parse_colon_attributes_cleanup(&$4);
+
+            if (!ctx->cur_buffer)
+            {
                 vkd3d_free($3);
                 YYABORT;
             }
@@ -8051,9 +8268,12 @@ func_prototype_no_attrs:
                         "Semantics are not allowed on void functions.");
             }
 
-            if ($7.reg_reservation.reg_type)
+            if ($7.reservations.count)
+            {
                 FIXME("Unexpected register reservation for a function.\n");
-            if ($7.reg_reservation.offset_type)
+                vkd3d_free($7.reservations.list);
+            }
+            if ($7.offset.type)
                 hlsl_error(ctx, &@5, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "packoffset() is not allowed on functions.");
 
@@ -8237,9 +8457,7 @@ var_modifier_identifier:
 colon_attributes:
       %empty
         {
-            $$.semantic = (struct hlsl_semantic){0};
-            $$.reg_reservation.reg_type = 0;
-            $$.reg_reservation.offset_type = 0;
+            $$ = (struct parse_colon_attributes){0};
         }
     | colon_attributes semantic
         {
@@ -8249,13 +8467,32 @@ colon_attributes:
         }
     | colon_attributes register_reservation
         {
-            $$ = $1;
-            if ($$.reg_reservation.reg_type)
-                hlsl_fixme(ctx, &@2, "Multiple register() reservations.");
+            bool unique = true;
 
-            $$.reg_reservation.reg_type = $2.reg_type;
-            $$.reg_reservation.reg_index = $2.reg_index;
-            $$.reg_reservation.reg_space = $2.reg_space;
+            $$ = $1;
+
+            for (size_t i = 0; i < $$.reservations.count; ++i)
+            {
+                struct hlsl_reg_reservation *reservation = &$$.reservations.list[i];
+
+                if (reservation->shader_type == $2.shader_type && reservation->profile == $2.profile)
+                {
+                    if (reservation->type != $2.type || reservation->index != $2.index
+                            || reservation->space != $2.space)
+                        hlsl_error(ctx, &@2, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                                "Conflicting register reservations: '%c%u' and '%c%u'.",
+                                reservation->type, reservation->index, $2.type, $2.index);
+                    unique = false;
+                }
+            }
+
+            if (unique)
+            {
+                if (!(vkd3d_array_reserve((void **)&$$.reservations.list,
+                         &$$.reservation_capacity, $$.reservations.count + 1, sizeof($2))))
+                    YYABORT;
+                $$.reservations.list[$$.reservations.count++] = $2;
+            }
         }
     | colon_attributes packoffset_reservation
         {
@@ -8267,8 +8504,8 @@ colon_attributes:
             }
             else
             {
-                $$.reg_reservation.offset_type = $2.offset_type;
-                $$.reg_reservation.offset_index = $2.offset_index;
+                $$.offset.type = $2.type;
+                $$.offset.index = $2.index;
             }
         }
 
@@ -8308,7 +8545,7 @@ register_reservation:
       ':' KW_REGISTER '(' unqualified_identifier ')'
         {
             memset(&$$, 0, sizeof($$));
-            if (!parse_reservation_index(ctx, $4, 0, &$$))
+            if (!parse_reservation_index(ctx, $4, NULL, 0, &$$))
                 hlsl_error(ctx, &@4, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register reservation '%s'.", $4);
 
@@ -8317,7 +8554,7 @@ register_reservation:
     | ':' KW_REGISTER '(' unqualified_identifier '[' expr ']' ')'
         {
             memset(&$$, 0, sizeof($$));
-            if (!parse_reservation_index(ctx, $4, evaluate_static_expression_as_uint(ctx, $6, &@6), &$$))
+            if (!parse_reservation_index(ctx, $4, NULL, evaluate_static_expression_as_uint(ctx, $6, &@6), &$$))
             {
                 hlsl_error(ctx, &@4, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register reservation '%s'.", $4);
@@ -8328,21 +8565,19 @@ register_reservation:
         }
     | ':' KW_REGISTER '(' unqualified_identifier ',' unqualified_identifier ')'
         {
+            const char *reservation = $4, *profile = NULL;
+
             memset(&$$, 0, sizeof($$));
-            if (parse_reservation_index(ctx, $6, 0, &$$))
+            if (!parse_reservation_space($6, &$$.space))
             {
-                hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
+                profile = $4;
+                reservation = $6;
             }
-            else if (parse_reservation_space($6, &$$.reg_space))
-            {
-                if (!parse_reservation_index(ctx, $4, 0, &$$))
-                    hlsl_error(ctx, &@4, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                            "Invalid register reservation '%s'.", $4);
-            }
-            else
+
+            if (!parse_reservation_index(ctx, reservation, profile, 0, &$$))
             {
                 hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                        "Invalid register or space reservation '%s'.", $6);
+                        "Invalid register or space reservation '%s, %s'.", $4, $6);
             }
 
             vkd3d_free($4);
@@ -8352,11 +8587,11 @@ register_reservation:
         {
             memset(&$$, 0, sizeof($$));
 
-            if (!parse_reservation_space($9, &$$.reg_space))
+            if (!parse_reservation_space($9, &$$.space))
                 hlsl_error(ctx, &@9, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register space reservation '%s'.", $9);
 
-            if (!parse_reservation_index(ctx, $4, evaluate_static_expression_as_uint(ctx, $6, &@6), &$$))
+            if (!parse_reservation_index(ctx, $4, NULL, evaluate_static_expression_as_uint(ctx, $6, &@6), &$$))
             {
                 hlsl_error(ctx, &@4, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register reservation '%s'.", $4);
@@ -8368,10 +8603,8 @@ register_reservation:
         }
     | ':' KW_REGISTER '(' unqualified_identifier ',' unqualified_identifier '[' expr ']' ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
-
             memset(&$$, 0, sizeof($$));
-            if (!parse_reservation_index(ctx, $6, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
+            if (!parse_reservation_index(ctx, $6, $4, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
             {
                 hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register reservation '%s'.", $6);
@@ -8383,14 +8616,12 @@ register_reservation:
         }
     | ':' KW_REGISTER '(' unqualified_identifier ',' unqualified_identifier ',' unqualified_identifier ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
-
             memset(&$$, 0, sizeof($$));
-            if (!parse_reservation_index(ctx, $6, 0, &$$))
+            if (!parse_reservation_index(ctx, $6, $4, 0, &$$))
                 hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register reservation '%s'.", $6);
 
-            if (!parse_reservation_space($8, &$$.reg_space))
+            if (!parse_reservation_space($8, &$$.space))
                 hlsl_error(ctx, &@8, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register space reservation '%s'.", $8);
 
@@ -8401,16 +8632,14 @@ register_reservation:
     | ':' KW_REGISTER '(' unqualified_identifier ',' unqualified_identifier '[' expr ']'
             ',' unqualified_identifier ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
-
             memset(&$$, 0, sizeof($$));
-            if (!parse_reservation_index(ctx, $6, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
+            if (!parse_reservation_index(ctx, $6, $4, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
             {
                 hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register reservation '%s'.", $6);
             }
 
-            if (!parse_reservation_space($11, &$$.reg_space))
+            if (!parse_reservation_space($11, &$$.space))
                 hlsl_error(ctx, &@11, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                         "Invalid register space reservation '%s'.", $11);
 
@@ -8526,7 +8755,8 @@ parameter_decl:
 
             $$.name = $3;
             $$.semantic = $5.semantic;
-            $$.reg_reservation = $5.reg_reservation;
+            $$.offset = $5.offset;
+            $$.reservations = $5.reservations;
 
             memset(&$$.initializer, 0, sizeof($$.initializer));
         }
@@ -9057,7 +9287,8 @@ variable_decl:
             $$->name = $1;
             $$->arrays = $2;
             $$->semantic = $3.semantic;
-            $$->reg_reservation = $3.reg_reservation;
+            $$->offset = $3.offset;
+            $$->reservations = $3.reservations;
             $$->annotations = $4;
         }
 
@@ -9431,6 +9662,8 @@ var_modifiers:
                 $$ = add_modifiers(ctx, $2, HLSL_MODIFIER_PRECISE, &@1);
             else if (!strcmp($1, "single"))
                 $$ = add_modifiers(ctx, $2, HLSL_MODIFIER_SINGLE, &@1);
+            else if (!strcmp($1, "globallycoherent"))
+                $$ = add_modifiers(ctx, $2, HLSL_MODIFIER_GLOBALLYCOHERENT, &@1);
             else
                 hlsl_error(ctx, &@1, VKD3D_SHADER_ERROR_HLSL_UNKNOWN_MODIFIER,
                         "Unknown modifier %s.", debugstr_a($1));
@@ -10292,4 +10525,5 @@ expr:
             $$ = $1;
             hlsl_block_add_block($$, $3);
             destroy_block($3);
+            (void)hlsl_yynerrs;
         }

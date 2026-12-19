@@ -339,7 +339,7 @@ static void prepend_uniform_copy(struct hlsl_ctx *ctx, struct hlsl_block *block,
             return;
 
         if (!(temp = hlsl_new_var(ctx, new_name, uniform->data_type,
-                &uniform->loc, NULL, uniform->storage_modifiers, NULL)))
+                &uniform->loc, NULL, uniform->storage_modifiers, NULL, NULL)))
         {
             vkd3d_free(new_name);
             return;
@@ -514,7 +514,7 @@ static struct hlsl_ir_var *add_semantic_var(struct hlsl_ctx *ctx, struct list *s
     }
     new_semantic.index = index;
     new_semantic.stream_index = stream_index;
-    if (!(ext_var = hlsl_new_var(ctx, new_name, type, loc, &new_semantic, modifiers, NULL)))
+    if (!(ext_var = hlsl_new_var(ctx, new_name, type, loc, &new_semantic, modifiers, NULL, NULL)))
     {
         vkd3d_free(new_name);
         hlsl_cleanup_semantic(&new_semantic);
@@ -1876,7 +1876,7 @@ static enum vkd3d_result resource_access_from_deref(struct hlsl_ctx *ctx, struct
     }
     else
     {
-        for (unsigned int i = 0; i <= deref->path_len; ++i)
+        for (unsigned int i = 0; i < deref->path_len; ++i)
         {
             if (deref_types[i]->class == HLSL_CLASS_UAV || deref_types[i]->class == HLSL_CLASS_TEXTURE)
             {
@@ -1965,7 +1965,7 @@ static struct hlsl_ir_node *lower_resource_stores(struct hlsl_ctx *ctx,
     deref = &store->lhs;
     tgsm = deref->var->is_tgsm;
 
-    if (!tgsm && !(deref->var->is_uniform && deref->path_len))
+    if (!tgsm && !deref->path_len)
         return NULL;
 
     if (resource_access_from_deref(ctx, block, deref, &resource_deref, &resource_type,
@@ -2045,6 +2045,10 @@ static struct hlsl_ir_node *generate_interlocked_coords(struct hlsl_ctx *ctx,
     if (instr->type != HLSL_IR_INTERLOCKED)
         return NULL;
     interlocked = hlsl_ir_interlocked(instr);
+
+    if (interlocked->coords.node)
+        return NULL;
+
     deref = &interlocked->dst;
     tgsm = deref->var->is_tgsm;
 
@@ -2971,6 +2975,7 @@ static void copy_propagation_invalidate_variable(struct hlsl_ctx *ctx, struct co
 
     TRACE_(copyprop)("Invalidate variable %s[%u]%s.\n", var_def->var->name, comp, debug_hlsl_writemask(writemask));
 
+    VKD3D_ASSERT(writemask);
     for (i = 0; i < 4; ++i)
     {
         if (writemask & (1u << i))
@@ -3660,29 +3665,26 @@ static void copy_propagation_record_store(struct hlsl_ctx *ctx, struct hlsl_ir_s
     struct hlsl_deref *lhs = &store->lhs;
     struct hlsl_ir_var *var = lhs->var;
     unsigned int start, count;
+    uint32_t writemask;
 
     if (!(var_def = copy_propagation_create_var_def(ctx, state, var)))
         return;
 
-    if (hlsl_component_index_range_from_deref(ctx, lhs, &start, &count))
-    {
-        unsigned int writemask = store->writemask;
+    writemask = store->writemask;
+    if (!hlsl_is_numeric_type(store->rhs.node->data_type))
+        writemask = VKD3DSP_WRITEMASK_0;
 
-        if (!hlsl_is_numeric_type(store->rhs.node->data_type))
-            writemask = VKD3DSP_WRITEMASK_0;
+    if (hlsl_component_index_range_from_deref(ctx, lhs, &start, &count))
         copy_propagation_set_value(ctx, var_def, start, writemask, store->rhs.node, store->node.index);
-    }
     else
-    {
-        copy_propagation_invalidate_variable_from_deref(ctx, var_def, lhs, store->writemask,
-                store->node.index);
-    }
+        copy_propagation_invalidate_variable_from_deref(ctx, var_def, lhs, writemask, store->node.index);
 }
 
 static void copy_propagation_invalidate_from_block(struct hlsl_ctx *ctx, struct copy_propagation_state *state,
         struct hlsl_block *block, unsigned int time)
 {
     struct hlsl_ir_node *instr;
+    uint32_t writemask;
 
     LIST_FOR_EACH_ENTRY(instr, &block->instrs, struct hlsl_ir_node, entry)
     {
@@ -3698,7 +3700,11 @@ static void copy_propagation_invalidate_from_block(struct hlsl_ctx *ctx, struct 
                 if (!(var_def = copy_propagation_create_var_def(ctx, state, var)))
                     continue;
 
-                copy_propagation_invalidate_variable_from_deref(ctx, var_def, lhs, store->writemask, time);
+                writemask = store->writemask;
+                if (!hlsl_is_numeric_type(store->rhs.node->data_type))
+                    writemask = VKD3DSP_WRITEMASK_0;
+
+                copy_propagation_invalidate_variable_from_deref(ctx, var_def, lhs, writemask, time);
 
                 break;
             }
@@ -7303,36 +7309,35 @@ static void allocate_register_reservations(struct hlsl_ctx *ctx, struct list *ex
 
     LIST_FOR_EACH_ENTRY(var, extern_vars, struct hlsl_ir_var, extern_entry)
     {
-        const struct hlsl_reg_reservation *reservation = &var->reg_reservation;
+        const struct hlsl_reg_reservation *reservation;
         unsigned int r;
 
-        if (reservation->reg_type)
-        {
-            for (r = 0; r <= HLSL_REGSET_LAST_OBJECT; ++r)
-            {
-                if (var->regs[r].allocation_size > 0)
-                {
-                    if (reservation->reg_type != get_regset_name(r))
-                    {
-                        struct vkd3d_string_buffer *type_string;
+        if (!(reservation = hlsl_ir_var_get_current_reservation(var, ctx)))
+            continue;
 
-                        /* We can throw this error because resources can only span across a single
-                         * regset, but we have to check for multiple regsets if we support register
-                         * reservations for structs for SM5. */
-                        type_string = hlsl_type_to_string(ctx, var->data_type);
-                        hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                                "Object of type '%s' must be bound to register type '%c'.",
-                                type_string->buffer, get_regset_name(r));
-                        hlsl_release_string_buffer(ctx, type_string);
-                    }
-                    else
-                    {
-                        var->regs[r].allocated = true;
-                        var->regs[r].space = reservation->reg_space;
-                        var->regs[r].index = reservation->reg_index;
-                    }
-                }
+        for (r = 0; r <= HLSL_REGSET_LAST_OBJECT; ++r)
+        {
+            if (!var->regs[r].allocation_size)
+                continue;
+
+            if (reservation->type != get_regset_name(r))
+            {
+                struct vkd3d_string_buffer *type_string;
+
+                /* We can throw this error because resources can only span across a single
+                 * regset, but we have to check for multiple regsets if we support register
+                 * reservations for structs for SM5. */
+                type_string = hlsl_type_to_string(ctx, var->data_type);
+                hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                        "Object of type '%s' must be bound to register type '%c'.",
+                        type_string->buffer, get_regset_name(r));
+                hlsl_release_string_buffer(ctx, type_string);
+                continue;
             }
+
+            var->regs[r].allocated = true;
+            var->regs[r].space = reservation->space;
+            var->regs[r].index = reservation->index;
         }
     }
 }
@@ -8173,38 +8178,38 @@ static void allocate_const_registers(struct hlsl_ctx *ctx, struct hlsl_block *bo
     {
         unsigned int reg_size = var->data_type->reg_size[HLSL_REGSET_NUMERIC];
         unsigned int bind_count = var->bind_count[HLSL_REGSET_NUMERIC];
+        const struct hlsl_reg_reservation *reservation;
+        unsigned int i, reg_idx;
 
         if (!var->is_uniform || reg_size == 0)
             continue;
 
-        if (var->reg_reservation.reg_type == 'c')
+        if (!(reservation = hlsl_ir_var_get_current_reservation(var, ctx)) || reservation->type != 'c')
+            continue;
+
+        reg_idx = reservation->index;
+        VKD3D_ASSERT(reg_size % 4 == 0);
+        for (i = 0; i < reg_size / 4; ++i)
         {
-            unsigned int reg_idx = var->reg_reservation.reg_index;
-            unsigned int i;
-
-            VKD3D_ASSERT(reg_size % 4 == 0);
-            for (i = 0; i < reg_size / 4; ++i)
+            if (i < bind_count)
             {
-                if (i < bind_count)
+                if (get_available_writemask(&allocator_used, reg_idx + i, 0, false, false) != VKD3DSP_WRITEMASK_ALL)
                 {
-                    if (get_available_writemask(&allocator_used, reg_idx + i, 0, false, false) != VKD3DSP_WRITEMASK_ALL)
-                    {
-                        hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                                "Overlapping register() reservations on 'c%u'.", reg_idx + i);
-                    }
-                    record_allocation(ctx, &allocator_used, reg_idx + i, VKD3DSP_WRITEMASK_ALL, 0, false, false);
+                    hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                            "Overlapping register() reservations on 'c%u'.", reg_idx + i);
                 }
-                record_allocation(ctx, &allocator, reg_idx + i, VKD3DSP_WRITEMASK_ALL, 0, false, false);
+                record_allocation(ctx, &allocator_used, reg_idx + i, VKD3DSP_WRITEMASK_ALL, 0, false, false);
             }
-
-            var->regs[HLSL_REGSET_NUMERIC].type = VSIR_REGISTER_CONSTBUFFER;
-            var->regs[HLSL_REGSET_NUMERIC].id = reg_idx;
-            var->regs[HLSL_REGSET_NUMERIC].allocation_size = reg_size / 4;
-            var->regs[HLSL_REGSET_NUMERIC].writemask = VKD3DSP_WRITEMASK_ALL;
-            var->regs[HLSL_REGSET_NUMERIC].allocated = true;
-            TRACE("Allocated reserved %s to %s.\n", var->name,
-                    debug_register(var->regs[HLSL_REGSET_NUMERIC], var->data_type));
+            record_allocation(ctx, &allocator, reg_idx + i, VKD3DSP_WRITEMASK_ALL, 0, false, false);
         }
+
+        var->regs[HLSL_REGSET_NUMERIC].type = VSIR_REGISTER_CONSTBUFFER;
+        var->regs[HLSL_REGSET_NUMERIC].id = reg_idx;
+        var->regs[HLSL_REGSET_NUMERIC].allocation_size = reg_size / 4;
+        var->regs[HLSL_REGSET_NUMERIC].writemask = VKD3DSP_WRITEMASK_ALL;
+        var->regs[HLSL_REGSET_NUMERIC].allocated = true;
+        TRACE("Allocated reserved %s to %s.\n", var->name,
+                debug_register(var->regs[HLSL_REGSET_NUMERIC], var->data_type));
     }
 
     vkd3d_free(allocator_used.allocations);
@@ -8703,8 +8708,8 @@ static const struct hlsl_buffer *get_reserved_buffer(struct hlsl_ctx *ctx,
 
     LIST_FOR_EACH_ENTRY(buffer, &ctx->buffers, const struct hlsl_buffer, entry)
     {
-        if (buffer->reservation.reg_type == 'b'
-                && buffer->reservation.reg_space == space && buffer->reservation.reg_index == index)
+        if (buffer->reservation.type == 'b'
+                && buffer->reservation.space == space && buffer->reservation.index == index)
         {
             if (allocated_only && !buffer->reg.allocated)
                 continue;
@@ -8715,22 +8720,23 @@ static const struct hlsl_buffer *get_reserved_buffer(struct hlsl_ctx *ctx,
     return NULL;
 }
 
-static void hlsl_calculate_buffer_offset(struct hlsl_ctx *ctx, struct hlsl_ir_var *var, bool register_reservation)
+static void hlsl_ir_var_calculate_buffer_offset(struct hlsl_ir_var *var,
+        struct hlsl_ctx *ctx, const struct hlsl_reg_reservation *reservation)
 {
     unsigned int var_reg_size = var->data_type->reg_size[HLSL_REGSET_NUMERIC];
     enum hlsl_type_class var_class = var->data_type->class;
     struct hlsl_buffer *buffer = var->buffer;
 
-    if (register_reservation)
+    if (reservation)
     {
-        var->buffer_offset = 4 * var->reg_reservation.reg_index;
+        var->buffer_offset = 4 * reservation->index;
         var->has_explicit_bind_point = 1;
     }
     else
     {
-        if (var->reg_reservation.offset_type == 'c')
+        if (var->offset.type == 'c')
         {
-            if (var->reg_reservation.offset_index % 4)
+            if (var->offset.index % 4)
             {
                 if (var_class == HLSL_CLASS_MATRIX)
                 {
@@ -8749,14 +8755,14 @@ static void hlsl_calculate_buffer_offset(struct hlsl_ctx *ctx, struct hlsl_ir_va
                 }
                 else if (var_class == HLSL_CLASS_VECTOR)
                 {
-                    unsigned int aligned_offset = hlsl_type_get_sm4_offset(var->data_type, var->reg_reservation.offset_index);
+                    unsigned int aligned_offset = hlsl_type_get_sm4_offset(var->data_type, var->offset.index);
 
-                    if (var->reg_reservation.offset_index != aligned_offset)
+                    if (var->offset.index != aligned_offset)
                         hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                                 "packoffset() reservations with vector types cannot span multiple registers.");
                 }
             }
-            var->buffer_offset = var->reg_reservation.offset_index;
+            var->buffer_offset = var->offset.index;
             var->has_explicit_bind_point = 1;
         }
         else
@@ -8773,6 +8779,7 @@ static void hlsl_calculate_buffer_offset(struct hlsl_ctx *ctx, struct hlsl_ir_va
 
 static void validate_buffer_offsets(struct hlsl_ctx *ctx)
 {
+    const struct hlsl_reg_reservation *reservation;
     struct hlsl_ir_var *var1, *var2;
     struct hlsl_buffer *buffer;
 
@@ -8819,10 +8826,8 @@ static void validate_buffer_offsets(struct hlsl_ctx *ctx)
         if (!buffer || buffer == ctx->globals_buffer)
             continue;
 
-        if (var1->reg_reservation.offset_type
-                || var1->reg_reservation.reg_type == 's'
-                || var1->reg_reservation.reg_type == 't'
-                || var1->reg_reservation.reg_type == 'u')
+        if (var1->offset.type || ((reservation = hlsl_ir_var_get_current_reservation(var1, ctx))
+                && (reservation->type == 's' || reservation->type == 't' || reservation->type == 'u')))
             buffer->manually_packed_elements = true;
         else
             buffer->automatically_packed_elements = true;
@@ -8836,8 +8841,22 @@ static void validate_buffer_offsets(struct hlsl_ctx *ctx)
     }
 }
 
+static const struct hlsl_reg_reservation *hlsl_ir_var_get_buffer_offset_register_reservation(
+        const struct hlsl_ir_var *var, struct hlsl_ctx *ctx)
+{
+    const struct hlsl_reg_reservation *reservation;
+
+    if (var->buffer != ctx->globals_buffer)
+        return NULL;
+    if (!(reservation = hlsl_ir_var_get_current_reservation(var, ctx)) || reservation->type != 'c')
+        return NULL;
+
+    return reservation;
+}
+
 void hlsl_calculate_buffer_offsets(struct hlsl_ctx *ctx)
 {
+    const struct hlsl_reg_reservation *reservation;
     struct hlsl_ir_var *var;
 
     LIST_FOR_EACH_ENTRY(var, &ctx->extern_vars, struct hlsl_ir_var, extern_entry)
@@ -8845,8 +8864,8 @@ void hlsl_calculate_buffer_offsets(struct hlsl_ctx *ctx)
         if (!var->is_uniform || hlsl_type_is_resource(var->data_type))
             continue;
 
-        if (hlsl_var_has_buffer_offset_register_reservation(ctx, var))
-            hlsl_calculate_buffer_offset(ctx, var, true);
+        if ((reservation = hlsl_ir_var_get_buffer_offset_register_reservation(var, ctx)))
+            hlsl_ir_var_calculate_buffer_offset(var, ctx, reservation);
     }
 
     LIST_FOR_EACH_ENTRY(var, &ctx->extern_vars, struct hlsl_ir_var, extern_entry)
@@ -8854,8 +8873,8 @@ void hlsl_calculate_buffer_offsets(struct hlsl_ctx *ctx)
         if (!var->is_uniform || hlsl_type_is_resource(var->data_type))
             continue;
 
-        if (!hlsl_var_has_buffer_offset_register_reservation(ctx, var))
-            hlsl_calculate_buffer_offset(ctx, var, false);
+        if (!(reservation = hlsl_ir_var_get_buffer_offset_register_reservation(var, ctx)))
+            hlsl_ir_var_calculate_buffer_offset(var, ctx, NULL);
     }
 }
 
@@ -8898,29 +8917,29 @@ static void allocate_buffers(struct hlsl_ctx *ctx)
         {
             const struct hlsl_reg_reservation *reservation = &buffer->reservation;
 
-            if (reservation->reg_type == 'b')
+            if (reservation->type == 'b')
             {
                 const struct hlsl_buffer *allocated_buffer = get_reserved_buffer(ctx,
-                        reservation->reg_space, reservation->reg_index, true);
+                        reservation->space, reservation->index, true);
                 unsigned int max_index = get_max_cbuffer_reg_index(ctx);
 
-                if (buffer->reservation.reg_index > max_index)
+                if (buffer->reservation.index > max_index)
                     hlsl_error(ctx, &buffer->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
                             "Buffer reservation cb%u exceeds target's maximum (cb%u).",
-                            buffer->reservation.reg_index, max_index);
+                            buffer->reservation.index, max_index);
 
                 if (allocated_buffer && allocated_buffer != buffer)
                 {
                     hlsl_error(ctx, &buffer->loc, VKD3D_SHADER_ERROR_HLSL_OVERLAPPING_RESERVATIONS,
                             "Multiple buffers bound to space %u, index %u.",
-                            reservation->reg_space, reservation->reg_index);
+                            reservation->space, reservation->index);
                     hlsl_note(ctx, &allocated_buffer->loc, VKD3D_SHADER_LOG_ERROR,
                             "Buffer %s is already bound to space %u, index %u.",
-                            allocated_buffer->name, reservation->reg_space, reservation->reg_index);
+                            allocated_buffer->name, reservation->space, reservation->index);
                 }
 
-                buffer->reg.space = reservation->reg_space;
-                buffer->reg.index = reservation->reg_index;
+                buffer->reg.space = reservation->space;
+                buffer->reg.index = reservation->index;
                 if (hlsl_version_ge(ctx, 5, 1))
                     buffer->reg.id = id++;
                 else
@@ -8930,7 +8949,7 @@ static void allocate_buffers(struct hlsl_ctx *ctx)
                 TRACE("Allocated reserved %s to space %u, index %u, id %u.\n",
                         buffer->name, buffer->reg.space, buffer->reg.index, buffer->reg.id);
             }
-            else if (!reservation->reg_type)
+            else if (!reservation->type)
             {
                 unsigned int max_index = get_max_cbuffer_reg_index(ctx);
                 while (get_reserved_buffer(ctx, 0, index, false))
@@ -8967,20 +8986,21 @@ static void allocate_buffers(struct hlsl_ctx *ctx)
 static const struct hlsl_ir_var *get_allocated_object(struct hlsl_ctx *ctx, enum hlsl_regset regset,
         uint32_t space, uint32_t index, bool allocated_only)
 {
+    const struct hlsl_reg_reservation *reservation;
     const struct hlsl_ir_var *var;
     unsigned int start, count;
 
     LIST_FOR_EACH_ENTRY(var, &ctx->extern_vars, const struct hlsl_ir_var, extern_entry)
     {
-        if (var->reg_reservation.reg_type == get_regset_name(regset)
-                && var->data_type->reg_size[regset])
+        if ((reservation = hlsl_ir_var_get_current_reservation(var, ctx))
+                && reservation->type == get_regset_name(regset) && var->data_type->reg_size[regset])
         {
             /* Vars with a reservation prevent non-reserved vars from being
              * bound there even if the reserved vars aren't used. */
-            start = var->reg_reservation.reg_index;
+            start = reservation->index;
             count = var->data_type->reg_size[regset];
 
-            if (var->reg_reservation.reg_space != space)
+            if (reservation->space != space)
                 continue;
 
             if (!var->regs[regset].allocated && allocated_only)
@@ -12148,12 +12168,12 @@ static void ctab_write_uniforms(struct ctab_ctx *ctab)
             put_u32(buffer, 0); /* name */
             if (r == HLSL_REGSET_NUMERIC)
             {
-                put_u32(buffer, vkd3d_make_u32(D3DXRS_FLOAT4, var->regs[r].id));
+                put_u32(buffer, vkd3d_make_u32(CTAB_REGISTER_SET_FLOAT4, var->regs[r].id));
                 put_u32(buffer, var->bind_count[r]);
             }
             else
             {
-                put_u32(buffer, vkd3d_make_u32(D3DXRS_SAMPLER, var->regs[r].index));
+                put_u32(buffer, vkd3d_make_u32(CTAB_REGISTER_SET_SAMPLER, var->regs[r].index));
                 put_u32(buffer, var->bind_count[r]);
             }
             put_u32(buffer, 0); /* type */
@@ -12814,6 +12834,12 @@ static bool sm4_generate_vsir_instr_expr(struct hlsl_ctx *ctx,
         case HLSL_OP1_FRACT:
             VKD3D_ASSERT(type_is_float(dst_type));
             generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_FRC, 0, 0, true);
+            return true;
+
+        case HLSL_OP1_ISNAN:
+            VKD3D_ASSERT(dst_type->e.numeric.type == HLSL_TYPE_BOOL);
+            VKD3D_ASSERT(type_is_float(expr->operands[0].node->data_type));
+            generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_ISNAN, 0, 0, true);
             return true;
 
         case HLSL_OP1_LOG2:
@@ -13815,9 +13841,11 @@ static bool sm4_generate_vsir_instr_interlocked(struct hlsl_ctx *ctx,
         [HLSL_INTERLOCKED_ADD] = VSIR_OP_ATOMIC_IADD,
         [HLSL_INTERLOCKED_AND] = VSIR_OP_ATOMIC_AND,
         [HLSL_INTERLOCKED_CMP_EXCH] = VSIR_OP_ATOMIC_CMP_STORE,
-        [HLSL_INTERLOCKED_MAX] = VSIR_OP_ATOMIC_UMAX,
-        [HLSL_INTERLOCKED_MIN] = VSIR_OP_ATOMIC_UMIN,
+        [HLSL_INTERLOCKED_IMAX] = VSIR_OP_ATOMIC_IMAX,
+        [HLSL_INTERLOCKED_IMIN] = VSIR_OP_ATOMIC_IMIN,
         [HLSL_INTERLOCKED_OR] = VSIR_OP_ATOMIC_OR,
+        [HLSL_INTERLOCKED_UMAX] = VSIR_OP_ATOMIC_UMAX,
+        [HLSL_INTERLOCKED_UMIN] = VSIR_OP_ATOMIC_UMIN,
         [HLSL_INTERLOCKED_XOR] = VSIR_OP_ATOMIC_XOR,
     };
 
@@ -13827,9 +13855,11 @@ static bool sm4_generate_vsir_instr_interlocked(struct hlsl_ctx *ctx,
         [HLSL_INTERLOCKED_AND] = VSIR_OP_IMM_ATOMIC_AND,
         [HLSL_INTERLOCKED_CMP_EXCH] = VSIR_OP_IMM_ATOMIC_CMP_EXCH,
         [HLSL_INTERLOCKED_EXCH] = VSIR_OP_IMM_ATOMIC_EXCH,
-        [HLSL_INTERLOCKED_MAX] = VSIR_OP_IMM_ATOMIC_UMAX,
-        [HLSL_INTERLOCKED_MIN] = VSIR_OP_IMM_ATOMIC_UMIN,
+        [HLSL_INTERLOCKED_IMAX] = VSIR_OP_IMM_ATOMIC_IMAX,
+        [HLSL_INTERLOCKED_IMIN] = VSIR_OP_IMM_ATOMIC_IMIN,
         [HLSL_INTERLOCKED_OR] = VSIR_OP_IMM_ATOMIC_OR,
+        [HLSL_INTERLOCKED_UMAX] = VSIR_OP_IMM_ATOMIC_UMAX,
+        [HLSL_INTERLOCKED_UMIN] = VSIR_OP_IMM_ATOMIC_UMIN,
         [HLSL_INTERLOCKED_XOR] = VSIR_OP_IMM_ATOMIC_XOR,
     };
 
@@ -13849,18 +13879,6 @@ static bool sm4_generate_vsir_instr_interlocked(struct hlsl_ctx *ctx,
     }
 
     opcode = is_imm ? imm_opcodes[interlocked->op] : opcodes[interlocked->op];
-
-    if (value->data_type->e.numeric.type == HLSL_TYPE_INT)
-    {
-        if (opcode == VSIR_OP_ATOMIC_UMAX)
-            opcode = VSIR_OP_ATOMIC_IMAX;
-        else if (opcode == VSIR_OP_ATOMIC_UMIN)
-            opcode = VSIR_OP_ATOMIC_IMIN;
-        else if (opcode == VSIR_OP_IMM_ATOMIC_UMAX)
-            opcode = VSIR_OP_IMM_ATOMIC_IMAX;
-        else if (opcode == VSIR_OP_IMM_ATOMIC_UMIN)
-            opcode = VSIR_OP_IMM_ATOMIC_IMIN;
-    }
 
     if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, opcode,
             is_imm ? 2 : 1, cmp_value ? 3 : 2)))
@@ -14192,6 +14210,7 @@ static struct extern_resource *sm4_get_extern_resources(struct hlsl_ctx *ctx, un
 {
     bool separate_components = ctx->profile->major_version == 5 && ctx->profile->minor_version == 0;
     struct extern_resource *extern_resources = NULL;
+    const struct hlsl_reg_reservation *reservation;
     const struct hlsl_ir_var *var;
     struct hlsl_buffer *buffer;
     enum hlsl_regset regset;
@@ -14202,6 +14221,8 @@ static struct extern_resource *sm4_get_extern_resources(struct hlsl_ctx *ctx, un
 
     LIST_FOR_EACH_ENTRY(var, &ctx->extern_vars, struct hlsl_ir_var, extern_entry)
     {
+        reservation = hlsl_ir_var_get_current_reservation(var, ctx);
+
         if (separate_components)
         {
             unsigned int component_count = hlsl_type_component_count(var->data_type);
@@ -14249,7 +14270,7 @@ static struct extern_resource *sm4_get_extern_resources(struct hlsl_ctx *ctx, un
                 extern_resources[*count].buffer = NULL;
 
                 extern_resources[*count].name = name;
-                extern_resources[*count].is_user_packed = !!var->reg_reservation.reg_type;
+                extern_resources[*count].is_user_packed = !!reservation;
 
                 extern_resources[*count].component_type = component_type;
 
@@ -14296,8 +14317,7 @@ static struct extern_resource *sm4_get_extern_resources(struct hlsl_ctx *ctx, un
                 extern_resources[*count].name = name;
                 /* For some reason 5.1 resources aren't marked as
                  * user-packed, but cbuffers still are. */
-                extern_resources[*count].is_user_packed = hlsl_version_lt(ctx, 5, 1)
-                        && !!var->reg_reservation.reg_type;
+                extern_resources[*count].is_user_packed = hlsl_version_lt(ctx, 5, 1) && reservation;
 
                 extern_resources[*count].component_type = hlsl_type_get_component_type(ctx, var->data_type, 0);
 
@@ -14337,7 +14357,7 @@ static struct extern_resource *sm4_get_extern_resources(struct hlsl_ctx *ctx, un
         extern_resources[*count].buffer = buffer;
 
         extern_resources[*count].name = name;
-        extern_resources[*count].is_user_packed = !!buffer->reservation.reg_type;
+        extern_resources[*count].is_user_packed = !!buffer->reservation.type;
 
         extern_resources[*count].component_type = NULL;
 
@@ -14609,8 +14629,13 @@ static void sm4_generate_vsir_add_dcl_texture(struct hlsl_ctx *ctx,
         vsir_dst_operand_init(&vsir_resource->reg,
                 uav ? VSIR_REGISTER_UAV : VSIR_REGISTER_RESOURCE, VSIR_DATA_UNUSED, 0);
 
-        if (uav && component_type->e.resource.rasteriser_ordered)
-            ins->flags = VKD3DSUF_RASTERISER_ORDERED_VIEW;
+        if (uav)
+        {
+            if (component_type->e.resource.rasteriser_ordered)
+                ins->flags |= VKD3DSUF_RASTERISER_ORDERED_VIEW;
+            if (component_type->modifiers & HLSL_MODIFIER_GLOBALLYCOHERENT)
+                ins->flags |= VKD3DSUF_GLOBALLY_COHERENT;
+        }
 
         multisampled = component_type->sampler_dim == HLSL_SAMPLER_DIM_2DMS
                 || component_type->sampler_dim == HLSL_SAMPLER_DIM_2DMSARRAY;
@@ -14871,8 +14896,13 @@ static void generate_vsir_descriptors_for_var(struct hlsl_ctx *ctx, struct vsir_
                     || component_type->sampler_dim == HLSL_SAMPLER_DIM_2DMSARRAY)
                 d->sample_count = component_type->sample_count;
 
-            if (type == VKD3D_SHADER_DESCRIPTOR_TYPE_UAV && component_type->e.resource.rasteriser_ordered)
-                d->uav_flags |= VKD3DSUF_RASTERISER_ORDERED_VIEW;
+            if (type == VKD3D_SHADER_DESCRIPTOR_TYPE_UAV)
+            {
+                if (component_type->e.resource.rasteriser_ordered)
+                    d->uav_flags |= VKD3DSUF_RASTERISER_ORDERED_VIEW;
+                if (component_type->modifiers & HLSL_MODIFIER_GLOBALLYCOHERENT)
+                    d->uav_flags |= VKD3DSUF_GLOBALLY_COHERENT;
+            }
 
             if (var->objects_usage[r][regset_offset].uav_read)
                 d->flags |= VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_UAV_READ;
@@ -15916,7 +15946,7 @@ static struct hlsl_ir_if *identify_limiter_uniform(struct hlsl_ctx *ctx,
     struct hlsl_ir_var *var;
     bool negated;
 
-    VKD3D_ASSERT(loop->unroll_type == HLSL_LOOP_FORCE_LOOP);
+    VKD3D_ASSERT(loop->unroll_type == HLSL_LOOP_FORCE_LOOP || loop->unroll_type == HLSL_LOOP_UNROLL);
     VKD3D_ASSERT(loop->type != HLSL_LOOP_DO_WHILE);
 
     /* If we don't find the loop conditional, this means that either this
@@ -16103,7 +16133,7 @@ static bool unroll_loops(struct hlsl_ctx *ctx, struct hlsl_ir_node *node, void *
 
     loop = hlsl_ir_loop(node);
 
-    if (loop->unroll_type == HLSL_LOOP_FORCE_LOOP)
+    if (loop->unroll_type == HLSL_LOOP_FORCE_LOOP || loop->unroll_type == HLSL_LOOP_FASTOPT)
         return false;
 
     if (loop->unroll_limit.node)
@@ -16140,8 +16170,9 @@ static bool identify_loop_limiters(struct hlsl_ctx *ctx, struct hlsl_ir_node *no
 
     if (loop->type == HLSL_LOOP_DO_WHILE)
         return false;
-    if (loop->unroll_type == HLSL_LOOP_FORCE_LOOP)
-        loop_unrolling_unroll_loop(ctx, program, loop, 255, true);
+    if (loop->unroll_type == HLSL_LOOP_FORCE_UNROLL || loop->unroll_type == HLSL_LOOP_FASTOPT)
+        return false;
+    loop_unrolling_unroll_loop(ctx, program, loop, 255, true);
 
     return false;
 }
@@ -16701,6 +16732,34 @@ static struct hlsl_ir_node *lower_isinf(struct hlsl_ctx *ctx, struct hlsl_ir_nod
     return hlsl_block_add_simple_load(ctx, block, func->return_var, &node->loc);
 }
 
+static struct hlsl_ir_node *lower_isnan(struct hlsl_ctx *ctx, struct hlsl_ir_node *node, struct hlsl_block *block)
+{
+    struct hlsl_ir_node *operands[HLSL_MAX_OPERANDS] = {0};
+    struct hlsl_constant_value false_value = {0};
+    struct hlsl_type *float_type;
+    struct hlsl_ir_expr *expr;
+    struct hlsl_ir_node *arg;
+
+    if (node->type != HLSL_IR_EXPR)
+        return NULL;
+
+    expr = hlsl_ir_expr(node);
+    if (expr->op != HLSL_OP1_ISNAN)
+        return NULL;
+
+    arg = expr->operands[0].node;
+
+    if (hlsl_version_lt(ctx, 4, 0) || hlsl_type_is_integer(arg->data_type))
+        return hlsl_block_add_constant(ctx, block, node->data_type, &false_value, &node->loc);
+
+    if (type_is_float(arg->data_type))
+        return NULL;
+
+    float_type = hlsl_change_base_type(ctx, arg->data_type, HLSL_TYPE_FLOAT);
+    operands[0] = hlsl_block_add_cast(ctx, block, arg, float_type, &node->loc);
+    return hlsl_block_add_expr(ctx, block, HLSL_OP1_ISNAN, operands, node->data_type, &node->loc);
+}
+
 static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *program,
         struct list *semantic_vars, struct hlsl_block *body,
         const struct hlsl_block *global_uniform_block, struct hlsl_ir_function_decl *entry_func)
@@ -16747,6 +16806,7 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
 
     replace_ir(ctx, lower_isfinite, body);
     replace_ir(ctx, lower_isinf, body);
+    replace_ir(ctx, lower_isnan, body);
 
     lower_return(ctx, entry_func, body, false);
 

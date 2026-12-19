@@ -83,6 +83,7 @@ enum vkd3d_shader_error
     VKD3D_SHADER_ERROR_DXBC_INVALID_SIGNATURE           = 8,
     VKD3D_SHADER_ERROR_DXBC_INVALID_STRING_REFERENCE    = 9,
     VKD3D_SHADER_ERROR_DXBC_INVALID_COMPONENT_TYPE      = 10,
+    VKD3D_SHADER_ERROR_DXBC_INVALID_SECTION_COUNT       = 11,
 
     VKD3D_SHADER_ERROR_TPF_MISMATCHED_CF                = 1000,
     VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_RANGE       = 1001,
@@ -652,6 +653,14 @@ static inline bool vsir_opcode_is_imm_atomic(enum vsir_opcode op)
     return VSIR_OP_IMM_ATOMIC_ALLOC <= op && op <= VSIR_OP_IMM_ATOMIC_XOR;
 }
 
+enum ctab_register_set
+{
+    CTAB_REGISTER_SET_BOOL,
+    CTAB_REGISTER_SET_INT4,
+    CTAB_REGISTER_SET_FLOAT4,
+    CTAB_REGISTER_SET_SAMPLER,
+};
+
 enum vsir_register_type
 {
     VSIR_REGISTER_TEMP,
@@ -974,6 +983,7 @@ enum vkd3d_shader_type
     VKD3D_SHADER_TYPE_TEXTURE,
     VKD3D_SHADER_TYPE_LIBRARY,
     VKD3D_SHADER_TYPE_COUNT,
+    VKD3D_SHADER_TYPE_UNSPECIFIED = -1,
 };
 
 struct vkd3d_shader_message_context;

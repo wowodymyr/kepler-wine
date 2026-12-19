@@ -1922,7 +1922,7 @@ HRESULT d3d12_resource_validate_desc(const D3D12_RESOURCE_DESC1 *desc, struct d3
             break;
 
         default:
-            WARN("Invalid resource dimension %#x.\n", desc->Dimension);
+            WARN("Invalid resource dimension %s.\n", debug_d3d12_resource_dimension(desc->Dimension));
             return E_INVALIDARG;
     }
 
@@ -2048,7 +2048,7 @@ static HRESULT d3d12_resource_init(struct d3d12_resource *resource, struct d3d12
             break;
 
         default:
-            WARN("Invalid resource dimension %#x.\n", resource->desc.Dimension);
+            WARN("Invalid resource dimension %s.\n", debug_d3d12_resource_dimension(resource->desc.Dimension));
             return E_INVALIDARG;
     }
 
@@ -3058,7 +3058,7 @@ static bool init_default_texture_view_desc(struct vkd3d_texture_view_desc *desc,
             break;
 
         default:
-            FIXME("Resource dimension %#x not implemented.\n", resource->desc.Dimension);
+            FIXME("Unhandled resource dimension %s.\n", debug_d3d12_resource_dimension(resource->desc.Dimension));
             return false;
     }
 
@@ -3254,12 +3254,12 @@ static void vkd3d_create_null_srv(struct d3d12_desc *descriptor,
                 vkd3d_desc.view_type = VK_IMAGE_VIEW_TYPE_2D;
                 break;
             }
-            FIXME("Unhandled view dimension %#x.\n", desc->ViewDimension);
+            FIXME("Unhandled view dimension %s.\n", debug_d3d12_srv_dimension(desc->ViewDimension));
             return;
     }
 
     if (!device->vk_info.EXT_robustness2)
-        WARN("Creating NULL SRV %#x.\n", desc->ViewDimension);
+        WARN("Creating NULL %s SRV.\n", debug_d3d12_srv_dimension(desc->ViewDimension));
 
     vkd3d_desc.format = vkd3d_get_format(device, VKD3D_NULL_VIEW_FORMAT, false);
     vkd3d_desc.miplevel_idx = 0;
@@ -3291,7 +3291,7 @@ static void vkd3d_create_buffer_srv(struct d3d12_desc *descriptor,
 
     if (desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
     {
-        WARN("Unexpected view dimension %#x.\n", desc->ViewDimension);
+        WARN("Unexpected view dimension %s.\n", debug_d3d12_srv_dimension(desc->ViewDimension));
         return;
     }
 
@@ -3424,7 +3424,7 @@ void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
                 vkd3d_texture_view_desc_normalise(&vkd3d_desc, &resource->desc);
                 break;
             default:
-                FIXME("Unhandled view dimension %#x.\n", desc->ViewDimension);
+                FIXME("Unhandled view dimension %s.\n", debug_d3d12_srv_dimension(desc->ViewDimension));
         }
     }
 
@@ -3482,12 +3482,12 @@ static void vkd3d_create_null_uav(struct d3d12_desc *descriptor,
                 vkd3d_desc.view_type = VK_IMAGE_VIEW_TYPE_2D;
                 break;
             }
-            FIXME("Unhandled view dimension %#x.\n", desc->ViewDimension);
+            FIXME("Unhandled view dimension %s.\n", debug_d3d12_uav_dimension(desc->ViewDimension));
             return;
     }
 
     if (!device->vk_info.EXT_robustness2)
-        WARN("Creating NULL UAV %#x.\n", desc->ViewDimension);
+        WARN("Creating NULL %s UAV.\n", debug_d3d12_uav_dimension(desc->ViewDimension));
 
     vkd3d_desc.format = vkd3d_get_format(device, VKD3D_NULL_VIEW_FORMAT, false);
     vkd3d_desc.miplevel_idx = 0;
@@ -3520,7 +3520,7 @@ static void vkd3d_create_buffer_uav(struct d3d12_desc *descriptor, struct d3d12_
 
     if (desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
     {
-        WARN("Unexpected view dimension %#x.\n", desc->ViewDimension);
+        WARN("Unexpected view dimension %s.\n", debug_d3d12_uav_dimension(desc->ViewDimension));
         return;
     }
 
@@ -3601,7 +3601,7 @@ static void vkd3d_create_texture_uav(struct d3d12_desc *descriptor,
                             desc->u.Texture3D.FirstWSlice, desc->u.Texture3D.WSize);
                 break;
             default:
-                FIXME("Unhandled view dimension %#x.\n", desc->ViewDimension);
+                FIXME("Unhandled view dimension %s.\n", debug_d3d12_uav_dimension(desc->ViewDimension));
         }
     }
 
@@ -3967,7 +3967,7 @@ void d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_dev
                 vkd3d_texture_view_desc_normalise(&vkd3d_desc, &resource->desc);
                 break;
             default:
-                FIXME("Unhandled view dimension %#x.\n", desc->ViewDimension);
+                FIXME("Unhandled view dimension %s.\n", debug_d3d12_rtv_dimension(desc->ViewDimension));
         }
     }
     else if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
@@ -4059,7 +4059,7 @@ void d3d12_dsv_desc_create_dsv(struct d3d12_dsv_desc *dsv_desc, struct d3d12_dev
                 vkd3d_texture_view_desc_normalise(&vkd3d_desc, &resource->desc);
                 break;
             default:
-                FIXME("Unhandled view dimension %#x.\n", desc->ViewDimension);
+                FIXME("Unhandled view dimension %s.\n", debug_d3d12_dsv_dimension(desc->ViewDimension));
         }
     }
 
